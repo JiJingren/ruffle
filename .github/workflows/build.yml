@@ -210,12 +210,12 @@ jobs:
           zip -qry Ruffle.framework.zip Ruffle.framework
           ls -la Ruffle.framework.zip
 
-      - name: Publish to rolling release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release view latest >/dev/null 2>&1 \
-            || gh release create latest --title "Latest Ruffle framework" \
-                 --notes "Rolling iOS static framework build (armv7, armv7s, arm64, i386, x86_64)."
-          gh release upload latest Ruffle.framework.zip --clobber
+          gh release view 1.0.0 >/dev/null 2>&1 \
+            || gh release create 1.0.0 --title "Ruffle framework" --notes-file RELEASE_NOTES.md
+          gh release edit 1.0.0 --title "Ruffle framework" --notes-file RELEASE_NOTES.md
+          gh release upload 1.0.0 Ruffle.framework.zip --clobber

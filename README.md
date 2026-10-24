@@ -74,9 +74,3 @@ All calls must be made from the main thread. The `view` passed to
 `RufflePlayerCreate` must be a `UIView` whose `+layerClass` is `CAEAGLLayer`.
 `widthPx` / `heightPx` are the drawable size in pixels and `pixelScale` is
 `contentScaleFactor * supersample` (used to map touch coordinates).
-
-## Building from source
-
-CI (GitHub Actions) builds all five architectures, merges the Objective-C
-wrapper into each Rust static library, and publishes `Ruffle.framework.zip` as a
-rolling release. See `.github/workflows/build.yml`.
