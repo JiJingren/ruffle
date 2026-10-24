@@ -23,8 +23,8 @@ slices. No Rust toolchain is required to use it.
    **Embed** to *Do Not Embed*.
 2. Add the system libraries the framework links against:
 
-   - Frameworks: `AudioToolbox`, `AVFoundation`, `CoreFoundation`, `Foundation`,
-     `OpenGLES`, `QuartzCore`, `Security`, `UIKit`
+   - Frameworks: `AudioToolbox`, `AVFoundation`, `CoreFoundation`, `CoreGraphics`,
+     `Foundation`, `OpenGLES`, `QuartzCore`, `Security`, `UIKit`
    - Libraries: `libiconv`, `libobjc`, `libSystem`
 
 3. Set the deployment target: iOS 4.0 for 32-bit-only apps, iOS 7.0 if you also
