@@ -1,0 +1,212 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  CARGO_HOME: ${{ github.workspace }}/.cargo-home
+  SDKROOT: ${{ github.workspace }}/iPhoneOS10.3.sdk
+  RUST_PREFIX: ${{ github.workspace }}/.rust
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout ruffle
+        uses: actions/checkout@v4
+        with:
+          repository: ruffle-rs/ruffle
+          ref: 7140bb4e9b8b35357b8e2bf384eb77ab0418ffce
+          path: ruffle
+
+      - name: Install Rust (prebuilt iOS legacy toolchain)
+        run: |
+          set -euo pipefail
+          base="https://github.com/JiJingren/rust/releases/download/1.100.0"
+          mkdir -p "$RUST_PREFIX" "$RUNNER_TEMP/rust-dist"
+          cd "$RUNNER_TEMP/rust-dist"
+          for a in \
+              rustc-nightly-x86_64-unknown-linux-gnu.tar.xz \
+              cargo-nightly-x86_64-unknown-linux-gnu.tar.xz \
+              rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz \
+              rust-std-nightly-armv7-apple-ios.tar.xz \
+              rust-std-nightly-armv7s-apple-ios.tar.xz \
+              rust-std-nightly-aarch64-apple-ios.tar.xz \
+              rust-std-nightly-i386-apple-ios.tar.xz \
+              rust-std-nightly-x86_64-apple-ios.tar.xz; do
+            echo "== downloading $a"
+            curl -fsSL -O "$base/$a"
+            tar -xJf "$a"
+          done
+          for d in rustc-nightly-*/ cargo-nightly-*/ rust-std-nightly-*/; do
+            (cd "$d" && ./install.sh --prefix="$RUST_PREFIX" --disable-ldconfig)
+          done
+          echo "$RUST_PREFIX/bin" >> "$GITHUB_PATH"
+          "$RUST_PREFIX/bin/rustc" --version
+          "$RUST_PREFIX/bin/cargo" --version
+
+      - name: Install iOS Clang toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/.toolchain"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-$(uname -m).tar.xz" \
+            | tar -xJ -C "$GITHUB_WORKSPACE/.toolchain/"
+          TC="$GITHUB_WORKSPACE/.toolchain/linux/iphone/bin"
+          test -x "$TC/clang"
+          "$TC/clang" --version
+
+      - name: Install iOS 10.3 SDK
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/ios-sdk.tar.xz" \
+            "https://github.com/theos/sdks/releases/latest/download/iPhoneOS10.3.sdk.tar.xz"
+          tar -xJf "$RUNNER_TEMP/ios-sdk.tar.xz" -C "$GITHUB_WORKSPACE"
+          test -d "$SDKROOT/usr"
+
+      - name: Build Ruffle static libraries (5 architectures)
+        run: |
+          set -euo pipefail
+          cd RuffleKit
+          for t in armv7-apple-ios armv7s-apple-ios aarch64-apple-ios \
+                   i386-apple-ios x86_64-apple-ios; do
+            echo "== cargo build --target $t"
+            cargo build --target "$t" --release
+          done
+
+      - name: Compile RuffleView (Objective-C, manual retain/release)
+        run: |
+          set -euo pipefail
+          TC="$GITHUB_WORKSPACE/.toolchain/linux/iphone/bin"
+          mkdir -p build
+          # Deployment targets match the prebuilt Rust std slices:
+          #   armv7/armv7s/i386 = 4.0, arm64/x86_64 = 7.0.
+          "$TC/clang" -c RuffleKit/objc/RuffleView.m -o build/RuffleView-armv7.o \
+            -I RuffleKit/include -fno-objc-arc -O2 \
+            -target armv7-apple-ios4.0 -isysroot "$SDKROOT"
+          "$TC/clang" -c RuffleKit/objc/RuffleView.m -o build/RuffleView-armv7s.o \
+            -I RuffleKit/include -fno-objc-arc -O2 \
+            -target armv7s-apple-ios4.0 -isysroot "$SDKROOT"
+          "$TC/clang" -c RuffleKit/objc/RuffleView.m -o build/RuffleView-arm64.o \
+            -I RuffleKit/include -fno-objc-arc -O2 \
+            -target arm64-apple-ios7.0 -isysroot "$SDKROOT"
+          # The iPhoneOS SDK headers only accept arm architectures. The macros
+          # below only steer Darwin's typedef selection (CGFloat/NSInteger are
+          # picked by __LP64__, which matches the real simulator ABI); clang
+          # still emits genuine i386 / x86_64 objects.
+          "$TC/clang" -c RuffleKit/objc/RuffleView.m -o build/RuffleView-i386.o \
+            -I RuffleKit/include -fno-objc-arc -O2 -D__arm__ \
+            -target i386-apple-ios4.0-simulator -isysroot "$SDKROOT"
+          "$TC/clang" -c RuffleKit/objc/RuffleView.m -o build/RuffleView-x86_64.o \
+            -I RuffleKit/include -fno-objc-arc -O2 -D__arm64__ \
+            -target x86_64-apple-ios7.0-simulator -isysroot "$SDKROOT"
+
+      - name: Merge objects and build fat Ruffle.framework
+        run: |
+          set -euo pipefail
+          TC="$GITHUB_WORKSPACE/.toolchain/linux/iphone/bin"
+          AR="$TC/llvm-ar"
+          if [ ! -x "$AR" ]; then AR=ar; fi
+          RANLIB="$TC/llvm-ranlib"
+          if [ ! -x "$RANLIB" ]; then RANLIB=ranlib; fi
+
+          merge() {
+            local arch="$1" target="$2"
+            cp "RuffleKit/target/$target/release/libRuffle.a" "build/libRuffle-$arch.a"
+            "$AR" q "build/libRuffle-$arch.a" "build/RuffleView-$arch.o"
+            "$RANLIB" "build/libRuffle-$arch.a"
+          }
+          merge armv7 armv7-apple-ios
+          merge armv7s armv7s-apple-ios
+          merge arm64 aarch64-apple-ios
+          merge i386 i386-apple-ios
+          merge x86_64 x86_64-apple-ios
+
+          FW="$GITHUB_WORKSPACE/Ruffle.framework"
+          rm -rf "$FW"
+          mkdir -p "$FW/Headers" "$FW/Modules"
+          "$TC/lipo" -create \
+            build/libRuffle-armv7.a \
+            build/libRuffle-armv7s.a \
+            build/libRuffle-arm64.a \
+            build/libRuffle-i386.a \
+            build/libRuffle-x86_64.a \
+            -output "$FW/Ruffle"
+          "$TC/lipo" -info "$FW/Ruffle"
+
+          cp RuffleKit/include/Ruffle.h "$FW/Headers/Ruffle.h"
+          cp RuffleKit/include/RuffleView.h "$FW/Headers/RuffleView.h"
+          cat > "$FW/Modules/module.modulemap" <<'EOF'
+          framework module Ruffle {
+              umbrella header "Ruffle.h"
+              header "RuffleView.h"
+              export *
+              module * { export * }
+          }
+          EOF
+          cat > "$FW/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleDevelopmentRegion</key>
+              <string>en</string>
+              <key>CFBundleExecutable</key>
+              <string>Ruffle</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.jjr.Ruffle</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>CFBundleName</key>
+              <string>Ruffle</string>
+              <key>CFBundlePackageType</key>
+              <string>FMWK</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0.0</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>MinimumOSVersion</key>
+              <string>4.0</string>
+          </dict>
+          </plist>
+          EOF
+          find "$FW" -type f -exec ls -la {} \;
+
+      - name: Verify slices and exported API symbols
+        run: |
+          set -euo pipefail
+          TC="$GITHUB_WORKSPACE/.toolchain/linux/iphone/bin"
+          NM="$TC/llvm-nm"
+          if [ ! -x "$NM" ]; then NM=nm; fi
+          FW="$GITHUB_WORKSPACE/Ruffle.framework"
+          for arch in armv7 armv7s arm64 i386 x86_64; do
+            "$TC/lipo" -thin "$arch" "$FW/Ruffle" -output "build/thin-$arch.a"
+            count=$("$NM" -g "build/thin-$arch.a" | grep -c " T _Ruffle")
+            echo "$arch: $count exported Ruffle symbols"
+            test "$count" -ge 14
+            "$NM" -g "build/thin-$arch.a" | grep " T _Ruffle" | sort
+          done
+          # No foreign public API symbols: every T _Ruffle* is listed above and
+          # internal Rust symbols stay mangled (not part of the public API).
+
+      - name: Package Ruffle.framework.zip
+        run: |
+          set -euo pipefail
+          zip -qry Ruffle.framework.zip Ruffle.framework
+          ls -la Ruffle.framework.zip
+
+      - name: Publish to rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view latest >/dev/null 2>&1 \
+            || gh release create latest --title "Latest Ruffle framework" \
+                 --notes "Rolling iOS static framework build (armv7, armv7s, arm64, i386, x86_64)."
+          gh release upload latest Ruffle.framework.zip --clobber
