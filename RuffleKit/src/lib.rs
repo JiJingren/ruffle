@@ -15,6 +15,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::{Arc, Mutex};
 use std::slice;
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use ruffle_core::{FloatDuration, Player, PlayerBuilder, StageAlign, StageScaleMo
 
 /// Opaque player handle handed out to C/ObjC callers.
 pub struct RufflePlayer {
-    player: Player,
+    player: Arc<Mutex<Player>>,
     /// View points -> viewport pixels factor (contentScaleFactor * supersample).
     pixel_scale: f32,
 }
@@ -62,13 +63,16 @@ fn mouse(player: *mut RufflePlayer, x: f32, y: f32, phase: MousePhase) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let p = unsafe { &mut *player };
         let (x, y) = ((x * p.pixel_scale) as f64, (y * p.pixel_scale) as f64);
+        let Ok(mut pl) = p.player.lock() else {
+            return;
+        };
         match phase {
             MousePhase::Move => {
-                p.player.handle_event(PlayerEvent::MouseMove { x, y });
+                pl.handle_event(PlayerEvent::MouseMove { x, y });
             }
             MousePhase::Down => {
-                p.player.handle_event(PlayerEvent::MouseMove { x, y });
-                p.player.handle_event(PlayerEvent::MouseDown {
+                pl.handle_event(PlayerEvent::MouseMove { x, y });
+                pl.handle_event(PlayerEvent::MouseDown {
                     x,
                     y,
                     button: MouseButton::Left,
@@ -76,8 +80,8 @@ fn mouse(player: *mut RufflePlayer, x: f32, y: f32, phase: MousePhase) {
                 });
             }
             MousePhase::Up => {
-                p.player.handle_event(PlayerEvent::MouseMove { x, y });
-                p.player.handle_event(PlayerEvent::MouseUp {
+                pl.handle_event(PlayerEvent::MouseMove { x, y });
+                pl.handle_event(PlayerEvent::MouseUp {
                     x,
                     y,
                     button: MouseButton::Left,
@@ -181,10 +185,13 @@ unsafe fn create_inner(
         }
     }
 
-    let mut player = builder.build();
-    player.preload(&mut ExecutionLimit::none());
-    if player.needs_render() {
-        player.render();
+    let player = builder.build();
+    {
+        let mut pl = player.lock().unwrap();
+        pl.preload(&mut ExecutionLimit::none());
+        if pl.needs_render() {
+            pl.render();
+        }
     }
 
     Box::into_raw(Box::new(RufflePlayer {
@@ -220,7 +227,10 @@ pub extern "C" fn RufflePlayerTick(player: *mut RufflePlayer, dt_seconds: f64) {
         } else {
             Duration::from_millis(16)
         };
-        p.player.tick(FloatDuration::from_std(dt));
+        let Ok(mut pl) = p.player.lock() else {
+            return;
+        };
+        pl.tick(FloatDuration::from_std(dt));
     }));
 }
 
@@ -231,7 +241,11 @@ pub extern "C" fn RufflePlayerNeedsRender(player: *mut RufflePlayer) -> bool {
         return false;
     }
     catch_unwind(AssertUnwindSafe(|| unsafe {
-        (&*player).player.needs_render()
+        let p = &*player;
+        let Ok(mut pl) = p.player.lock() else {
+            return false;
+        };
+        pl.needs_render()
     }))
     .unwrap_or(false)
 }
@@ -244,7 +258,11 @@ pub extern "C" fn RufflePlayerRender(player: *mut RufflePlayer) {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-        (&mut *player).player.render()
+        let p = &mut *player;
+        let Ok(mut pl) = p.player.lock() else {
+            return;
+        };
+        pl.render();
     }));
 }
 
@@ -257,12 +275,15 @@ pub extern "C" fn RufflePlayerResumeSurface(player: *mut RufflePlayer) {
     }
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         let p = &mut *player;
-        let backend: &mut dyn ruffle_render::backend::RenderBackend = p.player.renderer_mut();
+        let Ok(mut pl) = p.player.lock() else {
+            return;
+        };
+        let backend: &mut dyn ruffle_render::backend::RenderBackend = pl.renderer_mut();
         let backend: &mut dyn Any = backend;
         if let Some(renderer) = backend.downcast_mut::<gles::IosGlesRenderer>() {
             renderer.resume_surface();
         }
-        p.player.render();
+        pl.render();
     }));
 }
 
